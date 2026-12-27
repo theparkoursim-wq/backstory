@@ -17,6 +17,8 @@ pub struct Claude {
     child: Child,
     to: Option<ChildStdin>,
     from: BufReader<ChildStdout>,
+    /// The last answer broke off, so what comes next cannot be trusted.
+    broken: bool,
     folder: PathBuf,
 }
 
@@ -61,7 +63,13 @@ impl Claude {
         let mut child = command.spawn().map_err(|e| format!("Claude Code did not start: {e}"))?;
         let to = child.stdin.take();
         let from = BufReader::new(child.stdout.take().ok_or("Claude Code gives no answers")?);
-        Ok(Claude { child, to, from, folder })
+        Ok(Claude {
+            child,
+            to,
+            from,
+            broken: false,
+            folder,
+        })
     }
 
     pub fn folder(&self) -> &Path {
@@ -71,17 +79,19 @@ impl Claude {
 
 impl Answerer for Claude {
     fn ask(&mut self, question: &str, hear: &mut dyn FnMut(Part)) -> Result<()> {
-        let to = self.to.as_mut().ok_or("the session has ended")?;
+        let to = self.to.as_mut().filter(|_| !self.broken).ok_or("the session has ended")?;
+        self.broken = true;
         writeln!(to, "{}", json!({"type": "user", "message": {"role": "user", "content": question}}))?;
         to.flush()?;
         let result = read_answer(&mut self.from, hear);
         // Claude has read them by now. A copy of someone's life must not stay behind.
         let _ = std::fs::remove_file(self.folder.join("instructions.txt"));
-        result
+        self.broken = result.is_err();
+        result?.map_or(Ok(()), |why| Err(why.into()))
     }
 
     fn open(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        !self.broken && matches!(self.child.try_wait(), Ok(None))
     }
 }
 
@@ -96,8 +106,9 @@ fn forget_old_folders() {
     }
 }
 
-/// Reads one answer from the lines Claude Code prints.
-pub fn read_answer(from: &mut impl BufRead, hear: &mut dyn FnMut(Part)) -> Result<()> {
+/// Reads one answer from the lines Claude Code prints. `Some` is why Claude
+/// could not answer; it can still take the next question. After an `Err` it cannot.
+pub fn read_answer(from: &mut impl BufRead, hear: &mut dyn FnMut(Part)) -> Result<Option<String>> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -116,9 +127,12 @@ pub fn read_answer(from: &mut impl BufRead, hear: &mut dyn FnMut(Part)) -> Resul
                 return Err("Claude Code started with tools, so Backstory did not use it. Update Claude Code and try again.".into());
             }
             Some("result") if event["is_error"] == true => {
-                return Err(format!("Claude could not answer: {}", event["result"].as_str().unwrap_or("no reason given")).into());
+                return Ok(Some(format!(
+                    "Claude could not answer: {}",
+                    event["result"].as_str().unwrap_or("no reason given")
+                )));
             }
-            Some("result") => return Ok(()),
+            Some("result") => return Ok(None),
             _ => {}
         }
     }

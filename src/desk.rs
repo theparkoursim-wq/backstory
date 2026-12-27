@@ -240,18 +240,22 @@ mod tests {
     use crate::claude::read_answer;
 
     /// Plays back lines in the format Claude Code prints.
-    struct Recorded;
+    #[derive(Default)]
+    struct Recorded {
+        broken: bool,
+    }
     impl Answerer for Recorded {
         fn ask(&mut self, question: &str, hear: &mut dyn FnMut(Part)) -> Result<()> {
             thread::sleep(Duration::from_millis(40));
+            let mut read = |lines: String| {
+                let result = read_answer(&mut lines.as_bytes(), hear);
+                self.broken = result.is_err();
+                result?.map_or(Ok(()), |why| Err(why.into()))
+            };
             let answer = match question {
                 q if q.contains("not started") => "NOTHING ASKED",
-                q if q.contains("limit") => {
-                    return read_answer(
-                        &mut "{\"type\":\"result\",\"is_error\":true,\"result\":\"You have reached your limit\"}\n".as_bytes(),
-                        hear,
-                    )
-                }
+                q if q.contains("limit") => return read("{\"type\":\"result\",\"is_error\":true,\"result\":\"You have reached your limit\"}\n".into()),
+                q if q.contains("Salesforce") => return read("{\"type\":\"system\",\"tools\":[\"Bash\"]}\n{\"type\":\"result\",\"is_error\":false}\n".into()),
                 q if q.contains("angry") => "I calmed a customer whose order was lost twice. [2]",
                 _ => "NO FACT\nI have not done that.",
             };
@@ -263,13 +267,16 @@ mod tests {
                 );
             }
             lines += "{\"type\":\"result\",\"is_error\":false}\n";
-            read_answer(&mut lines.as_bytes(), hear)
+            read(lines)
+        }
+        fn open(&mut self) -> bool {
+            !self.broken
         }
     }
 
     fn desk() -> Desk {
         let profile = Profile::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/mara/work.me"))).unwrap();
-        Desk::open(profile, |_| Ok(Box::new(Recorded))).unwrap()
+        Desk::open(profile, |_| Ok(Box::new(Recorded::default()))).unwrap()
     }
     fn wait(desk: &Desk) -> Vec<Turn> {
         for _ in 0..200 {
@@ -308,8 +315,12 @@ mod tests {
     }
 
     #[test]
-    fn claude_with_tools_is_refused() {
-        let start = "{\"type\":\"system\",\"tools\":[\"Bash\"]}\n{\"type\":\"result\",\"is_error\":false}\n";
-        assert!(read_answer(&mut start.as_bytes(), &mut |_| {}).is_err());
+    fn claude_with_tools_is_never_asked_again() {
+        let mut desk = desk();
+        desk.ask("have you used Salesforce");
+        desk.ask("have you worked with angry customers");
+        for turn in wait(&desk) {
+            assert!(matches!(&turn.state, State::Failed(why) if why.contains("with tools")), "{turn:?}");
+        }
     }
 }
