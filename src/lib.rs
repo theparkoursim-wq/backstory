@@ -16,4 +16,8 @@ pub struct Part<'a>(pub &'a str);
 /// Whatever writes the answers: Claude, or a stand-in for tests.
 pub trait Answerer: Send {
     fn ask(&mut self, question: &str, hear: &mut dyn FnMut(Part)) -> Result<()>;
+    /// Whether it can take another question after an error.
+    fn open(&mut self) -> bool {
+        true
+    }
 }

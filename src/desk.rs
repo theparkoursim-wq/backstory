@@ -50,7 +50,9 @@ pub struct Desk {
     graph: Graph,
     projects: Vec<Project>,
     turns: Turns,
-    jobs: mpsc::Sender<Job>,
+    /// Closing this ends the worker.
+    jobs: Option<mpsc::Sender<Job>>,
+    worker: Option<thread::JoinHandle<()>>,
     said: String,
     last: Option<Instant>,
     current: Option<usize>,
@@ -66,7 +68,7 @@ impl Desk {
         let turns = Turns::default();
         let (jobs, to_do) = mpsc::channel();
         let (seen, facts, name, told) = (turns.clone(), profile.facts.clone(), profile.name.clone(), profile.instructions());
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("notes".into())
             .spawn(move || work(&seen, &facts, &name, &told, answerer, &to_do))?;
         Ok(Desk {
@@ -74,7 +76,8 @@ impl Desk {
             profile,
             projects,
             turns,
-            jobs,
+            jobs: Some(jobs),
+            worker: Some(worker),
             said: String::new(),
             last: None,
             current: None,
@@ -147,9 +150,24 @@ impl Desk {
             None => turns.push(new),
         }
         drop(turns);
-        let _ = self.jobs.send(Job { turn, version });
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job { turn, version });
+        }
     }
 }
+
+impl Drop for Desk {
+    /// Waits for the session to close, so it cleans up after itself.
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// How long to wait for more after a question has grown.
+const STILL_TALKING: Duration = Duration::from_millis(900);
 
 fn work(
     turns: &Mutex<Vec<Turn>>,
@@ -170,6 +188,11 @@ fn work(
                 change(turn);
             }
         };
+        // Someone still adding to a question may add more. Wait, instead of
+        // spending an answer on every piece.
+        if job.version > 0 {
+            thread::sleep(STILL_TALKING);
+        }
         let mut now = None;
         current(&mut |t| now = Some((t.question.clone(), t.proof.clone())));
         // The question has changed since: a newer job is waiting.
@@ -193,7 +216,7 @@ fn work(
             current(&mut |t| {
                 t.state = State::Writing;
                 t.first_word.get_or_insert(t.asked.elapsed());
-                t.answer = check(&said, &question, &known, name);
+                t.answer = check(&said, &known, name);
             });
         });
         current(&mut |t| {
@@ -203,7 +226,10 @@ fn work(
             }
         });
         if let Err(e) = result {
-            open = Err(e);
+            // A passing error, such as a busy moment, must not end the interview.
+            if !answerer.open() {
+                open = Err(e);
+            }
         }
     }
 }
@@ -271,13 +297,19 @@ mod tests {
     }
 
     #[test]
-    fn facts_stay_when_claude_fails() {
+    fn one_failed_answer_does_not_end_the_interview() {
         let mut desk = desk();
         desk.ask("what tools do you use, up to your limit");
         desk.ask("have you worked with angry customers");
         let turns = wait(&desk);
         assert_eq!(turns[0].state, State::Failed("Claude could not answer: You have reached your limit".into()));
-        assert!(matches!(turns[1].state, State::Failed(_)));
+        assert_eq!(turns[1].state, State::Done);
         assert!(!turns[0].near.is_empty() && !turns[1].near.is_empty());
+    }
+
+    #[test]
+    fn claude_with_tools_is_refused() {
+        let start = "{\"type\":\"system\",\"tools\":[\"Bash\"]}\n{\"type\":\"result\",\"is_error\":false}\n";
+        assert!(read_answer(&mut start.as_bytes(), &mut |_| {}).is_err());
     }
 }

@@ -79,6 +79,10 @@ impl Answerer for Claude {
         let _ = std::fs::remove_file(self.folder.join("instructions.txt"));
         result
     }
+
+    fn open(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
 /// Removes the empty folders of sessions that were closed by force.
@@ -106,6 +110,10 @@ pub fn read_answer(from: &mut impl BufRead, hear: &mut dyn FnMut(Part)) -> Resul
                 if let Some(text) = event["event"]["delta"]["text"].as_str() {
                     hear(Part(text));
                 }
+            }
+            // The interviewer's words reach Claude, so it must not be able to act.
+            Some("system") if event["tools"].as_array().is_some_and(|tools| !tools.is_empty()) => {
+                return Err("Claude Code started with tools, so Backstory did not use it. Update Claude Code and try again.".into());
             }
             Some("result") if event["is_error"] == true => {
                 return Err(format!("Claude could not answer: {}", event["result"].as_str().unwrap_or("no reason given")).into());

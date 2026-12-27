@@ -35,9 +35,9 @@ pub struct Answer {
     pub nothing_asked: bool,
 }
 
-/// Splits an answer into sentences and checks each. `asked` is the question:
-/// repeating a name from it is fine.
-pub fn check(answer: &str, asked: &str, facts: &[Fact], candidate: &str) -> Answer {
+/// Splits an answer into sentences and checks each. The question is not a
+/// source: repeating its words back would make any claim look true.
+pub fn check(answer: &str, facts: &[Fact], candidate: &str) -> Answer {
     let mut result = Answer {
         nothing_asked: answer.contains("NOTHING ASKED"),
         no_fact: answer.contains("NO FACT"),
@@ -56,7 +56,7 @@ pub fn check(answer: &str, asked: &str, facts: &[Fact], candidate: &str) -> Answ
             let source: Vec<String> = known
                 .iter()
                 .flat_map(|f| [f.text.as_str(), f.about.as_str()])
-                .chain([asked, candidate])
+                .chain([candidate])
                 .flat_map(|t| split(t).map(str::to_string))
                 .collect();
             let numbers: HashSet<String> = source.iter().filter_map(|w| number(w)).collect();
@@ -142,11 +142,7 @@ mod tests {
         p.facts
     }
     fn verdicts(answer: &str) -> Vec<Verdict> {
-        check(answer, "why should Acme hire you", &facts(), "Mara")
-            .sentences
-            .into_iter()
-            .map(|s| s.verdict)
-            .collect()
+        check(answer, &facts(), "Mara").sentences.into_iter().map(|s| s.verdict).collect()
     }
 
     #[test]
@@ -161,18 +157,16 @@ mod tests {
         assert_eq!(verdicts("I took 90 calls a day [1]."), [Verdict::Missing(vec!["90".into()])]);
         assert_eq!(verdicts("I used Zendesk at the help desk. [1]"), [Verdict::Missing(vec!["Zendesk".into()])]);
         assert_eq!(verdicts("I speak Spanish. [4]"), [Verdict::Missing(vec!["Spanish".into()])]);
+        // Words that only the interviewer said.
+        assert_eq!(verdicts("I have 10 years of experience. [1]"), [Verdict::Missing(vec!["10".into()])]);
+        assert_eq!(verdicts("I have used Salesforce at work. [4]"), [Verdict::Missing(vec!["Salesforce".into()])]);
         assert_eq!(verdicts("I am a natural leader."), [Verdict::Unsourced]);
         assert_eq!(verdicts("I led a team. [9]"), [Verdict::Unsourced]);
     }
 
     #[test]
     fn a_missing_fact_is_said() {
-        let a = check(
-            "NO FACT\nI haven't managed a team yet. I did handle 60 calls a day [1].",
-            "have you managed a team",
-            &facts(),
-            "Mara",
-        );
+        let a = check("NO FACT\nI haven't managed a team yet. I did handle 60 calls a day [1].", &facts(), "Mara");
         assert!(a.no_fact);
         assert_eq!(
             a.sentences.iter().map(|s| s.verdict.clone()).collect::<Vec<_>>(),
